@@ -14,7 +14,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Listener, Manager, State};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -172,6 +172,7 @@ pub struct Service {
     pub settings: Arc<Mutex<Settings>>,
     pub height_limit: Arc<AtomicU32>,
     preview: Arc<Mutex<Option<(Appearance, Instant)>>>,
+    password_privacy: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -219,7 +220,33 @@ fn atomic_json<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_companion_snapshot(state: State<'_, Service>) -> Snapshot {
-    state.snapshot.lock().unwrap().clone()
+    let snapshot = state.snapshot.lock().unwrap().clone();
+    mask_private_snapshot(snapshot, state.password_privacy.load(Ordering::SeqCst))
+}
+
+// Never emit or reveal cached labels/progress during password privacy; keep non-sensitive settings.
+fn mask_private_snapshot(mut snapshot: Snapshot, private: bool) -> Snapshot {
+    if private {
+        snapshot.sessions.clear();
+        snapshot.office = None;
+        snapshot.work_seconds = 0;
+        snapshot.mood_level = 0;
+        snapshot.paused = true;
+    }
+    snapshot
+}
+
+// A monotonically increasing revision rejects stale UI-thread work queued before a privacy change.
+fn publish_snapshot(
+    snapshot: &Arc<Mutex<Snapshot>>,
+    private: &AtomicBool,
+    next: Snapshot,
+) -> Snapshot {
+    let mut current = snapshot.lock().unwrap();
+    let mut next = mask_private_snapshot(next, private.load(Ordering::SeqCst));
+    next.updated_ms = now_ms().max(current.updated_ms.saturating_add(1));
+    *current = next.clone();
+    next
 }
 #[tauri::command]
 pub fn save_companion_settings(
@@ -341,12 +368,32 @@ pub fn start(
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let height_limit = Arc::new(AtomicU32::new(600));
     let preview = Arc::new(Mutex::new(None::<(Appearance, Instant)>));
+    // Fail closed until the password watcher reports its first observation.
+    let password_privacy = Arc::new(AtomicBool::new(true));
     app.manage(Service {
         snapshot: snapshot.clone(),
         settings: settings.clone(),
         height_limit: height_limit.clone(),
         preview: preview.clone(),
+        password_privacy: password_privacy.clone(),
     });
+    {
+        let privacy = password_privacy.clone();
+        let live_snapshot = snapshot.clone();
+        let handle = app.clone();
+        app.listen("kuro-privacy", move |event| {
+            let active = event.payload().trim() == "true";
+            privacy.store(active, Ordering::SeqCst);
+            // Keep the window hidden after exit until a fresh worker snapshot arrives.
+            let old = live_snapshot.lock().unwrap().clone();
+            let hidden = mask_private_snapshot(old, true);
+            let hidden = publish_snapshot(&live_snapshot, &privacy, hidden);
+            let _ = handle.emit("kuro-work-companion", &hidden);
+            let app = handle.clone();
+            let window = app.clone();
+            let _ = app.run_on_main_thread(move || sync_window(&window, &hidden));
+        });
+    }
     if let Some(main) = app.get_webview_window("main") {
         let follow_app = app.clone();
         let follow_snapshot = snapshot.clone();
@@ -396,7 +443,7 @@ pub fn start(
             let dt = last.elapsed().as_secs_f64();
             last = Instant::now();
             let suspend_gap = dt > 3.;
-            let hidden = paused.load(Ordering::Relaxed);
+            let hidden = paused.load(Ordering::Relaxed) || password_privacy.load(Ordering::SeqCst);
             if suspend_gap {
                 resume_floor = now;
             }
@@ -661,7 +708,7 @@ pub fn start(
                 updated_ms: now,
                 height_limit: height_limit.load(Ordering::Relaxed),
             };
-            *snapshot.lock().unwrap() = next.clone();
+            let next = publish_snapshot(&snapshot, &password_privacy, next);
             let _ = app.emit("kuro-work-companion", &next);
             if next.settings.enabled
                 && !next.paused
@@ -697,7 +744,7 @@ pub fn preview_appearance(app: &tauri::AppHandle, scale: Option<f64>, opacity: O
     }
     snapshot.updated_ms = now_ms();
     *service.preview.lock().unwrap() = Some((snapshot.appearance.clone(), Instant::now()));
-    *service.snapshot.lock().unwrap() = snapshot.clone();
+    let snapshot = publish_snapshot(&service.snapshot, &service.password_privacy, snapshot);
     let _ = app.emit("kuro-work-companion", &snapshot);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || sync_window(&handle, &snapshot));
@@ -730,6 +777,16 @@ fn ensure_window(app: &tauri::AppHandle) {
     }
 }
 fn sync_window(app: &tauri::AppHandle, snapshot: &Snapshot) {
+    let service = app.state::<Service>();
+    if snapshot.updated_ms != service.snapshot.lock().unwrap().updated_ms {
+        return; // queued positioning/show call from an earlier snapshot
+    }
+    if service.password_privacy.load(Ordering::SeqCst) {
+        if let Some(w) = app.get_webview_window("companion") {
+            let _ = w.hide();
+        }
+        return;
+    }
     let rows = snapshot.sessions.iter().filter(|r| r.visible).count()
         + usize::from(snapshot.office.is_some());
     let visible = snapshot.settings.enabled && !snapshot.paused && rows > 0;
@@ -813,6 +870,45 @@ fn should_display(active: bool, fresh: bool, observed_active: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_privacy_removes_content_and_rejects_stale_show_calls() {
+        let base = Snapshot {
+            settings: Settings {
+                enabled: true,
+                ..Default::default()
+            },
+            sessions: vec![Session {
+                label: "sensitive title".into(),
+                progress: "private progress".into(),
+                visible: true,
+                ..Default::default()
+            }],
+            office: Some("private office".into()),
+            work_seconds: 99,
+            mood_level: 1,
+            ..Default::default()
+        };
+        let private = AtomicBool::new(true);
+        let live = Arc::new(Mutex::new(Snapshot::default()));
+        let hidden = publish_snapshot(&live, &private, base.clone());
+        assert!(hidden.paused);
+        assert!(hidden.sessions.is_empty());
+        assert_eq!(hidden.office, None);
+        assert_eq!(hidden.work_seconds, 0);
+        assert_eq!(hidden.mood_level, 0);
+        private.store(false, Ordering::SeqCst);
+        let still_hidden =
+            publish_snapshot(&live, &private, mask_private_snapshot(base.clone(), true));
+        assert!(still_hidden.paused && still_hidden.sessions.is_empty());
+        assert!(still_hidden.updated_ms > hidden.updated_ms);
+        let fresh = publish_snapshot(&live, &private, base);
+        assert!(!fresh.paused && fresh.sessions.len() == 1);
+        assert!(fresh.updated_ms > still_hidden.updated_ms);
+    }
+    #[test]
+    fn companion_is_opt_in() {
+        assert!(!Settings::default().enabled);
+    }
     #[test]
     fn bubble_appearance_tracks_pet_and_rejects_nonfinite_values() {
         assert_eq!(Appearance::from_pet(1., 0.8).scale, 1.);

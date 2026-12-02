@@ -17,7 +17,7 @@ Implement `PassiveAdapter` in `src-tauri/src/companion/adapters.rs` (or a separa
 
 - Use source evidence for start/end/cancel. Reject stale end events from older turns and duplicate/out-of-order events. One session ending must not stop another.
 - Unknown/stale is never success. `succeeded` means a normal turn end, not successful tests or completion of the user's goal.
-- Display public commentary and tool categories only. Never expose hidden reasoning, code/output, secrets or full command arguments.
+- Display public commentary and tool categories only. Never extract or display hidden reasoning, raw tool output or full command arguments. Public commentary and titles can still contain sensitive content, so keep checkpoint files private and document retention. Complete JSON records may be temporarily parsed in memory before field selection.
 - Keep source files strictly read-only. Never change host configuration or install hooks as an automatic fallback.
 - Preserve resource budgets and graceful degradation; process existence or file mtime alone is not evidence of ongoing work.
 

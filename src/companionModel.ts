@@ -40,8 +40,8 @@ export function rotatingWindow<T>(rows: T[], limit: number, elapsedMs: number): 
 export function motorStatus(s: CompanionSnapshot): 'working' | 'waiting' | 'idle' {
   const rows = visibleSessions(s);
   if (!s.settings.enabled || s.paused) return 'idle';
-  if (rows.some(r => r.activity === 'waiting-approval')) return 'waiting';
   if (rows.some(r => r.activity === 'working') || s.office) return 'working';
+  if (rows.some(r => r.activity === 'waiting-approval')) return 'waiting';
   return 'idle';
 }
 export function demoSnapshot(): CompanionSnapshot {

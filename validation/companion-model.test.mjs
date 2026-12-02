@@ -57,3 +57,10 @@ test('minimal mode rotates all sessions through exactly one slot', () => {
   assert(bubbleRowHeight(cfg) < 40);
   assert.equal(bubbleCapacity({ ...cfg, layout: 'stacked' }, 5000), 6);
 });
+
+test('one session waiting for approval does not stop another active session', () => {
+  const s = demoSnapshot(); s.sessions[0].activity = 'waiting-approval'; s.sessions[1].activity = 'working';
+  assert.equal(motorStatus(s), 'working');
+  s.sessions[1].activity = 'waiting-update';
+  assert.equal(motorStatus(s), 'waiting');
+});
