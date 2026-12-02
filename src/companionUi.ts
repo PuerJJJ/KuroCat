@@ -26,7 +26,10 @@ export function renderBubbles(host: HTMLElement, snapshot: CompanionSnapshot) {
   const minimal = cfg.layout === 'minimal';
   const limit = minimal || nativeOverlay ? bubbleCapacity(cfg, snapshot.heightLimit) : cfg.maxSessions;
   const selected = rotatingWindow(rows, limit, performance.now() - state.since);
-  const signature = JSON.stringify([selected.map(r => [r.key, r.label, r.project, r.activity, r.progress, r.stage]), cfg, appearance, limit, snapshot.locale, snapshot.moodLevel, Math.floor(snapshot.workSeconds / 60)]);
+  // Upstream loads non-English catalogs asynchronously. Include resolved strings so
+  // the next poll repaints after a catalog finishes, even if the session is unchanged.
+  const resolvedText = selected.map(r => [statusLabel(r.activity, null), r.stage ? text(`stage_${r.stage}`) : '', r.source === 'office' ? text('officeWorking') : '']);
+  const signature = JSON.stringify([selected.map(r => [r.key, r.label, r.project, r.activity, r.progress, r.stage]), resolvedText, text(`mood_${snapshot.moodLevel}`), text('minutes'), cfg, appearance, limit, snapshot.locale, snapshot.moodLevel, Math.floor(snapshot.workSeconds / 60)]);
   if (signature === state.signature) return;
   const rotating = state.signature !== '' && rows.length > limit;
   state.signature = signature;
