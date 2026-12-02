@@ -5,7 +5,7 @@ mod tail;
 use adapters::{Mapping, PassiveAdapter};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -194,6 +194,7 @@ struct Reader {
     notice_until: u64,
     error: Option<String>,
     observed_active: bool,
+    scan_blocked: bool,
 }
 
 fn atomic_json<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
@@ -281,28 +282,96 @@ fn root(settings: &Settings, adapter: &dyn PassiveAdapter) -> PathBuf {
     adapter.default_root()
 }
 
-fn discover(root: &Path, adapter: &dyn PassiveAdapter) -> Result<(Vec<PathBuf>, bool), String> {
+#[derive(Debug)]
+struct DiscoveryGap {
+    path: PathBuf,
+    status: String,
+}
+
+#[derive(Debug)]
+struct Discovery {
+    paths: Vec<PathBuf>,
+    limited: bool,
+    gaps: Vec<DiscoveryGap>,
+}
+
+fn discovery_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        "permission"
+    } else {
+        "unavailable"
+    }
+    .to_string()
+}
+
+fn discover(root: &Path, adapter: &dyn PassiveAdapter) -> Result<Discovery, String> {
+    discover_with(root, adapter, |path| fs::read_dir(path))
+}
+
+// The injected directory opener keeps failure/retry tests deterministic across platforms.
+fn discover_with<F>(
+    root: &Path,
+    adapter: &dyn PassiveAdapter,
+    mut read_dir: F,
+) -> Result<Discovery, String>
+where
+    F: FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+{
     let mut pending = vec![(root.to_path_buf(), 0)];
     let mut files = vec![];
     let mut visited = 0;
     let mut limited = false;
+    let mut gaps = vec![];
     while let Some((dir, depth)) = pending.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                "permission"
-            } else {
-                "unavailable"
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 => return Err(discovery_error(&e)),
+            Err(e) => {
+                gaps.push(DiscoveryGap {
+                    path: dir,
+                    status: discovery_error(&e),
+                });
+                continue;
             }
-            .to_string()
-        })?;
-        for entry in entries.flatten() {
+        };
+        for entry in entries {
             visited += 1;
             if visited > 12000 {
                 limited = true;
+                // These directories were not completely scanned. Preserve known active
+                // readers under them instead of interpreting missing paths as completion.
+                gaps.push(DiscoveryGap {
+                    path: dir.clone(),
+                    status: "limit".into(),
+                });
+                gaps.extend(pending.iter().map(|(path, _)| DiscoveryGap {
+                    path: path.clone(),
+                    status: "limit".into(),
+                }));
                 break;
             }
-            let Ok(ty) = entry.file_type() else { continue };
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    // A partial iterator leaves the rest of this directory unknown.
+                    gaps.push(DiscoveryGap {
+                        path: dir.clone(),
+                        status: "read".into(),
+                    });
+                    continue;
+                }
+            };
             let p = entry.path();
+            let ty = match entry.file_type() {
+                Ok(ty) => ty,
+                Err(_) => {
+                    gaps.push(DiscoveryGap {
+                        path: p,
+                        status: "read".into(),
+                    });
+                    continue;
+                }
+            };
             if ty.is_symlink() {
                 continue;
             }
@@ -321,7 +390,88 @@ fn discover(root: &Path, adapter: &dyn PassiveAdapter) -> Result<(Vec<PathBuf>, 
         files.truncate(32);
         limited = true;
     }
-    Ok((files, limited))
+    Ok(Discovery {
+        paths: files,
+        limited,
+        gaps,
+    })
+}
+
+fn update_discovery_status(info: &mut SourceInfo, discovery: &Discovery) {
+    info.limited = discovery.limited;
+    info.errors = discovery
+        .gaps
+        .iter()
+        .filter(|gap| gap.status != "limit")
+        .count();
+    if info.errors > 0 {
+        info.status = discovery
+            .gaps
+            .iter()
+            .find(|gap| gap.status == "permission")
+            .or_else(|| discovery.gaps.iter().find(|gap| gap.status != "limit"))
+            .map(|gap| gap.status.clone())
+            .unwrap_or_else(|| "read".into());
+    } else if discovery.paths.is_empty() && discovery.gaps.is_empty() {
+        info.status = "empty".into();
+    }
+}
+
+// Keep previously observed open turns when a subtree is unreadable. Readers outside
+// the gap and newly discovered files can still proceed; the 32-reader budget remains.
+fn retain_gap_readers(
+    readers: &mut BTreeMap<String, Reader>,
+    next: &mut BTreeMap<String, Reader>,
+    adapter: usize,
+    root: &Path,
+    candidates: &BTreeSet<String>,
+    gaps: &[DiscoveryGap],
+) -> usize {
+    let selected: Vec<_> = readers
+        .iter()
+        .filter_map(|(key, r)| {
+            if r.adapter != adapter
+                || !r.path.starts_with(root)
+                || !r.observed_active
+                || r.mapping.outcome.is_some()
+                || candidates.contains(key)
+            {
+                return None;
+            }
+            gaps.iter()
+                .find(|gap| r.path.starts_with(&gap.path))
+                .map(|gap| (key.clone(), gap.status.clone()))
+        })
+        .take(32)
+        .collect();
+    let count = selected.len();
+    for (key, status) in selected {
+        if let Some(mut reader) = readers.remove(&key) {
+            reader.error = Some(status);
+            reader.scan_blocked = true;
+            next.insert(key, reader);
+        }
+    }
+    count
+}
+
+// A traversal budget is distinct from a malformed/oversized log. Only the former
+// may clear a cached "limit" error on rediscovery without resetting the reader.
+fn retry_discovered_reader(mut reader: Reader) -> Option<Reader> {
+    if reader.scan_blocked
+        || matches!(
+            reader.error.as_deref(),
+            Some("permission" | "unavailable" | "read")
+        )
+    {
+        reader.error = None;
+        reader.scan_blocked = false;
+    }
+    if reader.error.is_none() {
+        Some(reader)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -468,27 +618,45 @@ pub fn start(
                     if enabled {
                         titles.insert(id.into(), adapter.titles(&root(&s, adapter.as_ref())));
                         match discover(&root(&s, adapter.as_ref()), adapter.as_ref()) {
-                            Ok((paths, limited)) => {
-                                info.limited = limited;
-                                if paths.is_empty() {
-                                    info.status = "empty".into();
+                            Ok(mut discovery) => {
+                                update_discovery_status(&mut info, &discovery);
+                                let candidate_keys: BTreeSet<String> = discovery
+                                    .paths
+                                    .iter()
+                                    .map(|path| {
+                                        tail::digest(format!("{id}:{}", path.display()).as_bytes())
+                                    })
+                                    .collect();
+                                // Under a partial scan keep already-observed active
+                                // candidates ahead of newly discovered files at the cap.
+                                if !discovery.gaps.is_empty() {
+                                    discovery.paths.sort_by_key(|path| {
+                                        let key = tail::digest(
+                                            format!("{id}:{}", path.display()).as_bytes(),
+                                        );
+                                        !readers.get(&key).is_some_and(|r| {
+                                            r.observed_active && r.mapping.outcome.is_none()
+                                        })
+                                    });
                                 }
-                                for path in paths {
+                                let retained = retain_gap_readers(
+                                    &mut readers,
+                                    &mut next,
+                                    index,
+                                    &root(&s, adapter.as_ref()),
+                                    &candidate_keys,
+                                    &discovery.gaps,
+                                );
+                                let available = 32usize.saturating_sub(retained);
+                                if discovery.paths.len() > available {
+                                    info.limited = true;
+                                }
+                                for path in discovery.paths.into_iter().take(available) {
                                     let key =
                                         tail::digest(format!("{id}:{}", path.display()).as_bytes());
                                     let reader = readers
                                         .remove(&key)
-                                        .map(|mut r| {
-                                            // Retry transient I/O without losing an observed open turn.
-                                            if matches!(
-                                                r.error.as_deref(),
-                                                Some("permission" | "unavailable" | "read")
-                                            ) {
-                                                r.error = None;
-                                            }
-                                            r
-                                        })
-                                        .filter(|r| r.error.is_none())
+                                        .and_then(retry_discovered_reader)
                                         .unwrap_or_else(|| {
                                             let c =
                                                 cache.files.get(&key).cloned().unwrap_or_default();
@@ -504,6 +672,7 @@ pub fn start(
                                                 notice_until: 0,
                                                 error: None,
                                                 observed_active: false,
+                                                scan_blocked: false,
                                             }
                                         });
                                     next.insert(key, reader);
@@ -522,6 +691,7 @@ pub fn start(
                                 for key in old_keys {
                                     if let Some(mut r) = readers.remove(&key) {
                                         r.error = Some(e.clone());
+                                        r.scan_blocked = true;
                                         next.insert(key, r);
                                     }
                                 }
@@ -870,6 +1040,186 @@ fn should_display(active: bool, fresh: bool, observed_active: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct DiscoveryFixture(PathBuf);
+    impl DiscoveryFixture {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "kurocat-discovery-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(root.join("healthy/session")).unwrap();
+            fs::create_dir_all(root.join("blocked/session")).unwrap();
+            fs::write(root.join("healthy/session/session.v4.jsonl.zstd"), []).unwrap();
+            fs::write(root.join("blocked/session/session.v4.jsonl.zstd"), []).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for DiscoveryFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture_reader(path: PathBuf, adapter: usize, active: bool) -> Reader {
+        Reader {
+            path,
+            adapter,
+            tail: tail::Tail::new(false, tail::Position::default()),
+            mapping: Mapping {
+                id: "id".into(),
+                run: "run".into(),
+                activity: "working".into(),
+                ..Default::default()
+            },
+            catching_up: false,
+            notice_until: 0,
+            error: None,
+            observed_active: active,
+            scan_blocked: false,
+        }
+    }
+
+    #[test]
+    fn partial_scan_keeps_readable_sessions_and_marks_inaccessible_subtree() {
+        let fixture = DiscoveryFixture::new();
+        let blocked = fixture.0.join("blocked");
+        for (kind, expected) in [
+            (std::io::ErrorKind::PermissionDenied, "permission"),
+            (std::io::ErrorKind::NotFound, "unavailable"),
+        ] {
+            let scan = discover_with(&fixture.0, &adapters::Dsh, |dir| {
+                if dir == blocked {
+                    Err(std::io::Error::from(kind))
+                } else {
+                    fs::read_dir(dir)
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                scan.paths,
+                vec![fixture.0.join("healthy/session/session.v4.jsonl.zstd")]
+            );
+            assert_eq!(scan.gaps.len(), 1);
+            assert_eq!(scan.gaps[0].path, blocked);
+            assert_eq!(scan.gaps[0].status, expected);
+            let mut info = SourceInfo {
+                status: "ready".into(),
+                ..Default::default()
+            };
+            update_discovery_status(&mut info, &scan);
+            assert_eq!(info.status, expected);
+            assert_eq!(info.errors, 1);
+        }
+    }
+
+    #[test]
+    fn root_open_failure_is_not_mistaken_for_partial_success() {
+        let fixture = DiscoveryFixture::new();
+        for (kind, expected) in [
+            (std::io::ErrorKind::PermissionDenied, "permission"),
+            (std::io::ErrorKind::NotFound, "unavailable"),
+        ] {
+            let result = discover_with(&fixture.0, &adapters::Dsh, |_| {
+                Err(std::io::Error::from(kind))
+            });
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn partial_scan_retains_only_previously_active_readers_in_failed_subtrees() {
+        let fixture = DiscoveryFixture::new();
+        let blocked = fixture.0.join("blocked");
+        let active_path = blocked.join("session/session.v4.jsonl.zstd");
+        let gaps = vec![DiscoveryGap {
+            path: blocked,
+            status: "permission".into(),
+        }];
+        let mut readers = BTreeMap::new();
+        readers.insert(
+            "active".into(),
+            fixture_reader(active_path.clone(), 0, true),
+        );
+        readers.insert(
+            "not-observed".into(),
+            fixture_reader(active_path.clone(), 0, false),
+        );
+        readers.insert("other-source".into(), fixture_reader(active_path, 1, true));
+        readers.insert(
+            "healthy".into(),
+            fixture_reader(
+                fixture.0.join("healthy/session/session.v4.jsonl.zstd"),
+                0,
+                true,
+            ),
+        );
+        let mut next = BTreeMap::new();
+        assert_eq!(
+            retain_gap_readers(
+                &mut readers,
+                &mut next,
+                0,
+                &fixture.0,
+                &BTreeSet::new(),
+                &gaps
+            ),
+            1
+        );
+        let retained = &next["active"];
+        assert!(retained.observed_active);
+        assert_eq!(retained.error.as_deref(), Some("permission"));
+        assert!(should_display(true, false, retained.observed_active));
+        assert!(readers.contains_key("healthy"));
+        assert!(readers.contains_key("other-source"));
+        assert!(readers.contains_key("not-observed"));
+    }
+
+    #[test]
+    fn successful_rediscovery_retries_scan_gap_without_clearing_log_limit() {
+        let fixture = DiscoveryFixture::new();
+        let path = fixture.0.join("blocked/session/session.v4.jsonl.zstd");
+        let mut prior = fixture_reader(path.clone(), 0, true);
+        prior.error = Some("limit".into());
+        prior.scan_blocked = true;
+        let resumed = retry_discovered_reader(prior).expect("discovery cap is retryable");
+        assert!(resumed.observed_active);
+        assert!(resumed.error.is_none());
+        assert!(!resumed.scan_blocked);
+
+        let mut oversized = fixture_reader(path, 0, true);
+        oversized.error = Some("limit".into());
+        assert!(
+            retry_discovered_reader(oversized).is_none(),
+            "oversized log must still reset through the checkpoint path"
+        );
+    }
+
+    #[test]
+    fn gap_retention_respects_reader_budget_and_skips_discovered_candidates() {
+        let fixture = DiscoveryFixture::new();
+        let blocked = fixture.0.join("blocked");
+        let gaps = vec![DiscoveryGap {
+            path: blocked.clone(),
+            status: "limit".into(),
+        }];
+        let mut readers = BTreeMap::new();
+        for i in 0..40 {
+            readers.insert(
+                format!("{i:02}"),
+                fixture_reader(blocked.join(format!("{i}/session.v4.jsonl.zstd")), 0, true),
+            );
+        }
+        let candidates = BTreeSet::from(["00".to_string()]);
+        let mut next = BTreeMap::new();
+        assert_eq!(
+            retain_gap_readers(&mut readers, &mut next, 0, &fixture.0, &candidates, &gaps),
+            32
+        );
+        assert!(!next.contains_key("00"));
+        assert_eq!(next.len(), 32);
+    }
+
     #[test]
     fn password_privacy_removes_content_and_rejects_stale_show_calls() {
         let base = Snapshot {
@@ -972,11 +1322,12 @@ mod tests {
     #[ignore = "reads real local logs, run explicitly on a development machine"]
     fn local_read_only_adapters() {
         for adapter in adapters::registry() {
-            let (paths, _) = discover(
+            let paths = discover(
                 &root(&Settings::default(), adapter.as_ref()),
                 adapter.as_ref(),
             )
-            .unwrap();
+            .unwrap()
+            .paths;
             assert!(!paths.is_empty(), "no local fixture for {}", adapter.id());
             let mut count = 0;
             for p in paths.iter().take(32) {

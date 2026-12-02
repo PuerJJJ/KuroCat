@@ -28,7 +28,7 @@ Work-companion settings live in `companion.json`; cursors and normalized state l
 - Discovery currently selects the latest 32 files per tool (not the 1–6 display limit), with a 12,000-entry traversal budget. More concurrent files can evict an older long-running session.
 - Host crashes with no end event can leave an observed session in Waiting for an update. This is not a process-liveness claim, and it does not accumulate work time.
 - Codex approval/user-input states are not claimed to be exact. Tool errors are not automatically promoted to whole-turn failure. A normal turn end is not proof that the requested work succeeded.
-- Source-format errors are isolated and reported. Partial lines/frames wait for more bytes; unsupported/corrupt/oversized input is not repaired.
+- Source-format errors are isolated and reported. An unreadable or vanished subdirectory does not block other readable projects; already observed active sessions behind an incomplete scan are retained as waiting and can resume after rediscovery. Root failures remain visible as source errors. Partial lines/frames wait for more bytes; unsupported/corrupt/oversized input is not repaired.
 - Remote sessions, all historical host versions, fork/subagent grouping, Windows/Linux runtime acceptance, and full macOS Spaces/mixed-DPI acceptance are not covered.
 - English/Chinese copy is provided; some Japanese/Korean labels and the new German, Spanish, Portuguese and Russian work-companion labels use English fallback text and need native-language review.
 
